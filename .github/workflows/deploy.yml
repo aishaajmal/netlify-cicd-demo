@@ -1,0 +1,92 @@
+name: CI/CD - Test, Deploy to Netlify, Load Test
+
+# Runs every time you push to main (or when you press "Run workflow")
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # ---------- JOB 1: test the code and deploy it to Netlify ----------
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install packages
+        run: npm install
+
+      - name: Run the simple test
+        run: npm test
+
+      - name: Deploy to Netlify (production)
+        run: npx --yes netlify-cli@latest deploy --prod --dir=public --message "Deploy from GitHub Actions ${{ github.sha }}"
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+
+  # ---------- JOB 2: load test the live site with JMeter ----------
+  load-test:
+    needs: deploy
+    runs-on: ubuntu-latest
+    env:
+      SITE_HOST: ${{ secrets.SITE_HOST }}
+      THREADS: ${{ secrets.JMETER_THREADS || '100' }}
+      LOOPS: ${{ secrets.JMETER_LOOPS || '100' }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Install Java (JMeter needs it)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Download JMeter
+        run: |
+          curl -fsSL https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-5.6.3.tgz -o jmeter.tgz
+          tar -xzf jmeter.tgz
+
+      - name: Wait until the site is live
+        run: |
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "https://$SITE_HOST/" || true)
+            echo "Try $i: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 5
+          done
+          echo "Site did not become live in time"; exit 1
+
+      - name: Run JMeter (THREADS x LOOPS = total requests)
+        run: |
+          echo "Total requests: $((THREADS * LOOPS))"
+          ./apache-jmeter-5.6.3/bin/jmeter -n -t jmeter/load-test.jmx \
+            -l results.jtl -e -o report \
+            -Jhost="$SITE_HOST" -Jthreads="$THREADS" -Jloops="$LOOPS"
+
+      - name: Check the results
+        run: |
+          total=$(( $(wc -l < results.jtl) - 1 ))
+          failed=$(awk -F, 'NR>1 && $8!="true"{c++} END{print c+0}' results.jtl)
+          echo "Requests sent : $total"
+          echo "Requests failed: $failed"
+          # Fail the pipeline if more than 5% of requests failed
+          if [ $(( failed * 100 )) -gt $(( total * 5 )) ]; then
+            echo "Too many failures"; exit 1
+          fi
+
+      - name: Save the JMeter report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jmeter-report
+          path: |
+            report
+            results.jtl
